@@ -1,0 +1,390 @@
+name: Build APK
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Criar projeto
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_CC'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.clashcoach"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.clashcoach"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+          }
+          EOF_CC
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_CC'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application android:label="Clash Coach" android:theme="@android:style/Theme.Material.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".CoachService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+              </application>
+          </manifest>
+          EOF_CC
+          mkdir -p app/src/main/java/com/example/clashcoach
+          cat > app/src/main/java/com/example/clashcoach/ClaudeClient.kt <<'EOF_CC'
+          package com.example.clashcoach
+
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.util.concurrent.TimeUnit
+
+          class ClaudeClient(private val apiKey: String) {
+              private val http = OkHttpClient.Builder()
+                  .callTimeout(20, TimeUnit.SECONDS)
+                  .build()
+
+              // Modelo rápido para reduzir o atraso. Troque por outro se quiser mais precisão.
+              private val model = "claude-haiku-5-5"
+
+              private val system = """
+          Você é um coach de Clash Royale. Recebe um print da partida em andamento.
+          Identifique: suas cartas na mão, seu elixir, as tropas do oponente na arena e o tempo.
+          Responda em português, no máximo 3 linhas curtas, neste formato:
+          JOGUE: <carta> em <posição: ponte esquerda/direita, atrás da torre, centro, etc.>
+          CONTRA: <melhor resposta ao ataque atual do oponente, ou "sem ataque">
+          Se a tela não for de uma partida, responda apenas: AGUARDANDO PARTIDA.
+          Não invente cartas que você não enxerga.
+          """.trimIndent()
+
+              fun advise(jpegBase64: String): String {
+                  val body = JSONObject().apply {
+                      put("model", model)
+                      put("max_tokens", 150)
+                      put("system", system)
+                      put("messages", JSONArray().put(JSONObject().apply {
+                          put("role", "user")
+                          put("content", JSONArray()
+                              .put(JSONObject().apply {
+                                  put("type", "image")
+                                  put("source", JSONObject().apply {
+                                      put("type", "base64")
+                                      put("media_type", "image/jpeg")
+                                      put("data", jpegBase64)
+                                  })
+                              })
+                              .put(JSONObject().apply {
+                                  put("type", "text")
+                                  put("text", "O que eu jogo agora?")
+                              }))
+                      }))
+                  }.toString()
+
+                  val req = Request.Builder()
+                      .url("https://api.anthropic.com/v1/messages")
+                      .header("x-api-key", apiKey)
+                      .header("anthropic-version", "2023-06-01")
+                      .post(body.toRequestBody("application/json".toMediaType()))
+                      .build()
+
+                  http.newCall(req).execute().use { resp ->
+                      val txt = resp.body?.string().orEmpty()
+                      if (!resp.isSuccessful) return "Erro ${resp.code}: ${txt.take(120)}"
+                      val content = JSONObject(txt).getJSONArray("content")
+                      val sb = StringBuilder()
+                      for (i in 0 until content.length()) {
+                          val b = content.getJSONObject(i)
+                          if (b.optString("type") == "text") sb.append(b.getString("text"))
+                      }
+                      return sb.toString().trim()
+                  }
+              }
+          }
+          EOF_CC
+          mkdir -p app/src/main/java/com/example/clashcoach
+          cat > app/src/main/java/com/example/clashcoach/CoachService.kt <<'EOF_CC'
+          package com.example.clashcoach
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.util.Base64
+          import android.util.DisplayMetrics
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.widget.TextView
+          import kotlinx.coroutines.*
+          import java.io.ByteArrayOutputStream
+
+          class CoachService : Service() {
+              private var projection: MediaProjection? = null
+              private var display: VirtualDisplay? = null
+              private var reader: ImageReader? = null
+              private var overlay: TextView? = null
+              private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  startForegroundCompat()
+                  val code = intent?.getIntExtra("code", 0) ?: 0
+                  val data = intent?.getParcelableExtra<Intent>("data")
+                  if (data == null) { stopSelf(); return START_NOT_STICKY }
+
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  projection = mpm.getMediaProjection(code, data).also {
+                      it.registerCallback(object : MediaProjection.Callback() {
+                          override fun onStop() { stopSelf() }
+                      }, Handler(Looper.getMainLooper()))
+                  }
+                  setupCapture()
+                  setupOverlay()
+                  startLoop()
+                  return START_NOT_STICKY
+              }
+
+              private fun startForegroundCompat() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("coach", "Clash Coach", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "coach")
+                      .setContentTitle("Clash Coach ativo")
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  } else startForeground(1, n)
+              }
+
+              private fun setupCapture() {
+                  val m = DisplayMetrics()
+                  @Suppress("DEPRECATION")
+                  (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(m)
+                  // Reduz a resolução para acelerar envio e custo.
+                  val scale = 0.5f
+                  val w = (m.widthPixels * scale).toInt()
+                  val h = (m.heightPixels * scale).toInt()
+                  reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+                  display = projection!!.createVirtualDisplay(
+                      "coach", w, h, m.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                      reader!!.surface, null, null
+                  )
+              }
+
+              private fun setupOverlay() {
+                  val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  overlay = TextView(this).apply {
+                      text = "Clash Coach: aguardando..."
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(0xCC000000.toInt())
+                      textSize = 14f
+                      setPadding(24, 16, 24, 16)
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP }
+                  wm.addView(overlay, lp)
+              }
+
+              private fun startLoop() {
+                  val key = getSharedPreferences("coach", Context.MODE_PRIVATE).getString("key", "") ?: ""
+                  val client = ClaudeClient(key)
+                  scope.launch {
+                      while (isActive) {
+                          val b64 = grabFrameBase64()
+                          if (b64 != null) {
+                              val answer = try { client.advise(b64) } catch (e: Exception) { "Erro: ${e.message}" }
+                              withContext(Dispatchers.Main) { overlay?.text = answer }
+                          }
+                          delay(500) // só pede nova dica quando a anterior terminou
+                      }
+                  }
+              }
+
+              private fun grabFrameBase64(): String? {
+                  val image = reader?.acquireLatestImage() ?: return null
+                  image.use {
+                      val plane = it.planes[0]
+                      val rowPadding = plane.rowStride - plane.pixelStride * it.width
+                      val bmp = Bitmap.createBitmap(
+                          it.width + rowPadding / plane.pixelStride, it.height, Bitmap.Config.ARGB_8888
+                      )
+                      bmp.copyPixelsFromBuffer(plane.buffer)
+                      val cropped = Bitmap.createBitmap(bmp, 0, 0, it.width, it.height)
+                      val out = ByteArrayOutputStream()
+                      cropped.compress(Bitmap.CompressFormat.JPEG, 60, out)
+                      return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                  }
+              }
+
+              override fun onDestroy() {
+                  scope.cancel()
+                  overlay?.let { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(it) }
+                  display?.release()
+                  reader?.close()
+                  projection?.stop()
+                  super.onDestroy()
+              }
+          }
+          EOF_CC
+          mkdir -p app/src/main/java/com/example/clashcoach
+          cat > app/src/main/java/com/example/clashcoach/MainActivity.kt <<'EOF_CC'
+          package com.example.clashcoach
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+          import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              private lateinit var keyInput: EditText
+              private val reqCapture = 1001
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val prefs = getSharedPreferences("coach", Context.MODE_PRIVATE)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 96, 48, 48)
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "Clash Coach\n1) Cole sua chave da API da Anthropic\n2) Toque em Iniciar e permita a captura\n3) Abra o Clash Royale"
+                      textSize = 16f
+                  }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+                  keyInput = EditText(this).apply {
+                      hint = "sk-ant-..."
+                      setText(prefs.getString("key", ""))
+                  }
+                  root.addView(keyInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+                  root.addView(Button(this).apply {
+                      text = "Iniciar"
+                      setOnClickListener { start(prefs.edit()) }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Parar"
+                      setOnClickListener { stopService(Intent(this@MainActivity, CoachService::class.java)) }
+                  })
+                  setContentView(root)
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+              }
+
+              private fun start(editor: android.content.SharedPreferences.Editor) {
+                  val key = keyInput.text.toString().trim()
+                  if (key.isEmpty()) { Toast.makeText(this, "Cole a chave da API", Toast.LENGTH_SHORT).show(); return }
+                  editor.putString("key", key).apply()
+
+                  if (!Settings.canDrawOverlays(this)) {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      Toast.makeText(this, "Permita 'exibir sobre outros apps' e volte", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(mpm.createScreenCaptureIntent(), reqCapture)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == reqCapture && resultCode == RESULT_OK && data != null) {
+                      val i = Intent(this, CoachService::class.java)
+                          .putExtra("code", resultCode)
+                          .putExtra("data", data)
+                      startForegroundService(i)
+                      moveTaskToBack(true)
+                  }
+              }
+          }
+          EOF_CC
+          cat > build.gradle.kts <<'EOF_CC'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_CC
+          cat > settings.gradle.kts <<'EOF_CC'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "ClashCoach"
+          include(":app")
+          EOF_CC
+      - name: Compilar
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClashCoach-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
